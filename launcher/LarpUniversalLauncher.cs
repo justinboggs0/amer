@@ -555,7 +555,7 @@ namespace AmerLauncher
 
         public bool SkipIntro = true;
         public bool RayTracing = true;
-        public const int CurrentPreset4GbVersion = 3;
+        public const int CurrentPreset4GbVersion = 4;
         public string VramMode = "Auto";
         public int Preset4GbVersion = 0;
         public bool Optimize6GbVram = false;
@@ -1971,15 +1971,9 @@ namespace AmerLauncher
             _cfg = LauncherConfig.Load(_configPath, _gpu, _nativeRes);
             if (EffectiveVramMode() == "4 GB")
             {
-                if (isFirstRun || _cfg.Preset4GbVersion < 2)
+                if (isFirstRun || _cfg.Preset4GbVersion < LauncherConfig.CurrentPreset4GbVersion)
                 {
                     Apply4GbGraphicsPresetToIni(true);
-                    _cfg.Preset4GbVersion = LauncherConfig.CurrentPreset4GbVersion;
-                    SaveConfigSilent();
-                }
-                else if (_cfg.Preset4GbVersion < LauncherConfig.CurrentPreset4GbVersion)
-                {
-                    Migrate4GbPresetV2ToV3();
                     _cfg.Preset4GbVersion = LauncherConfig.CurrentPreset4GbVersion;
                     SaveConfigSilent();
                 }
@@ -5061,16 +5055,6 @@ namespace AmerLauncher
         {
             string target = enabled ? tier : "Off";
             ApplyVramModeChange(target);
-        }
-
-        private void Migrate4GbPresetV2ToV3()
-        {
-            var updates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            updates["directional_shadow_quality"] = "medium";
-            updates["global_illumination_quality"] = "default";
-            updates["volumetrics_quality"] = "default";
-            updates["water_quality"] = "default";
-            GameSettingsIni.Save(GameSettingsIni.GetPath(_larpRoot), updates);
         }
 
         private void Apply4GbGraphicsPresetToIni(bool enable)
