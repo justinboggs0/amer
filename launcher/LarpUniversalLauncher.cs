@@ -31,8 +31,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Moriz Brasco / AMER")]
 [assembly: AssemblyProduct("AMER")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Moriz Brasco — GNU GPL-3.0-or-later")]
-[assembly: AssemblyVersion("6.1.1.0")]
-[assembly: AssemblyFileVersion("6.1.1.0")]
+[assembly: AssemblyVersion("6.1.2.0")]
+[assembly: AssemblyFileVersion("6.1.2.0")]
 
 namespace AmerLauncher
 {
@@ -1833,7 +1833,7 @@ namespace AmerLauncher
     // ========================================================================
     class LauncherForm : Form
     {
-        private const string AppVersion = "6.1.1";
+        private const string AppVersion = "6.1.2";
         private readonly string _larpRoot, _configPath;
         private readonly NativeApi.GpuInfo _gpu;
         private readonly Size _nativeRes;

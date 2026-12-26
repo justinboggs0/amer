@@ -397,6 +397,9 @@ pub(crate) struct Twin {
     last_tick: std::sync::atomic::AtomicU64,
     /// True while this twin's WDDM residency priority is demoted to `Low`.
     demoted: std::sync::atomic::AtomicBool,
+    /// Per-twin mutex acquired strictly on the rare slow wake path when a
+    /// demoted idle twin returns to active use (fast path stays lock-free).
+    wake_lock: std::sync::Mutex<()>,
     /// Per-plane UAV creation latches (`[0]` = `colour`, `[1]` = `plane`),
     /// set strictly after a valid host UAV is created on that plane
     /// (`descriptor/host.rs`). Avoids copying or running `record_plane_pass`
@@ -423,26 +426,35 @@ const TWIN_IDLE_SECS: u64 = 3;
 static LIVE_TWINS: std::sync::Mutex<Vec<std::sync::Weak<Twin>>> = std::sync::Mutex::new(Vec::new());
 
 impl Twin {
-    /// Records active use of this twin and promotes it back to `Priority::Critical`
-    /// if it was previously demoted while cold.
+    /// Records active use of this twin (lock-free fast path) and promotes +
+    /// repins it back to local VRAM if it was previously demoted while cold.
     #[inline]
     pub(crate) fn touch(&self) {
-        use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
         self.last_tick.store(TWIN_TICK.load(Relaxed), Relaxed);
-        if self.demoted.load(Relaxed) && self.demoted.swap(false, AcqRel) {
-            if let Some(host) = crate::host::host_if_initialized() {
-                if let Some(plane) = self.plane.as_ref() {
-                    let pair = [self.colour.texture.clone(), plane.texture.clone()];
-                    crate::residency::set_resources_batch(&host.device, &pair, crate::residency::Priority::Critical);
-                } else {
-                    crate::residency::set_resource(
-                        &host.device,
-                        &self.colour.texture,
-                        crate::residency::Priority::Critical,
-                    );
-                }
+        if !self.demoted.load(Acquire) {
+            return;
+        }
+        self.wake_from_demotion();
+    }
+
+    #[cold]
+    fn wake_from_demotion(&self) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        let _guard = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.demoted.load(Acquire) {
+            return;
+        }
+        if let Some(host) = crate::host::host_if_initialized() {
+            if let Some(plane) = self.plane.as_ref() {
+                let pair = [self.colour.texture.clone(), plane.texture.clone()];
+                crate::residency::repin_resident(&host.device, &pair);
+            } else {
+                let single = [self.colour.texture.clone()];
+                crate::residency::repin_resident(&host.device, &single);
             }
         }
+        self.demoted.store(false, Release);
     }
 
     /// Marks this twin's colour (and optional plane) textures as referenced by
@@ -540,6 +552,20 @@ pub(crate) fn twins_second() {
             }
         }
         crate::residency::set_resources_batch(&host.device, &resources, crate::residency::Priority::Low);
+        // Re-check for any twin that woke concurrently while the batch Low call
+        // was in flight so its final WDDM priority never remains stale at Low.
+        let mut reawoken = Vec::new();
+        for twin in &to_demote {
+            if !twin.demoted.load(std::sync::atomic::Ordering::Acquire) {
+                reawoken.push(twin.colour.texture.clone());
+                if let Some(plane) = twin.plane.as_ref() {
+                    reawoken.push(plane.texture.clone());
+                }
+            }
+        }
+        if !reawoken.is_empty() {
+            crate::residency::set_resources_batch(&host.device, &reawoken, crate::residency::Priority::Critical);
+        }
     }
 }
 
@@ -824,6 +850,7 @@ fn twin_texture(
         enhanced,
         last_tick: std::sync::atomic::AtomicU64::new(TWIN_TICK.load(Relaxed)),
         demoted: std::sync::atomic::AtomicBool::new(false),
+        wake_lock: std::sync::Mutex::new(()),
         uav_used: Default::default(),
         in_checked: std::sync::atomic::AtomicBool::new(false),
         #[cfg(feature = "diagnostics")]

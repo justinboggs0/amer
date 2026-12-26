@@ -5,7 +5,7 @@
 # AMER
 
 Custom Windows compatibility layer and native launcher by Moriz Brasco.<br/>
-Latest release: [**AMER v6.1.1**](https://github.com/MorizBrasco/amer/releases/tag/v6.1.1) — Stability hotfix for **4 GB / 6 GB / 8 GB+** (RT ON & RT OFF / Legacy). **No shader recompile needed from v6.1.0.**<br/>
+Latest release: [**AMER v6.1.2**](https://github.com/MorizBrasco/amer/releases/tag/v6.1.2) — General stability and visual hotfix for **4 GB / 6 GB / 8 GB+** (RT ON & RT OFF / Legacy). **No shader recompile needed from v6.1.0 / v6.1.1.**<br/>
 Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 
 [English](#english) | [Bahasa Indonesia](#bahasa-indonesia) | [Performance](#performance) | [Build](#building-from-source) | [Fluxer](https://fluxer.gg/NloyFNpm) | [Credits](CREDITS.md) | [GPL-3.0](LICENSE)
@@ -40,14 +40,18 @@ Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 
 > **NVIDIA note:** drivers **616.92** and **617.42** are the most stable versions tested so far (**621.x** currently has known DXGI crash and Frame Generation issues).
 
+### What's New in v6.1.2
+
+- General stability, visual, and gameplay improvements across all GPU tiers (RT ON & RT OFF / Legacy). *(No shader recompile needed from `v6.1.0` / `v6.1.1`.)*
+
+<details>
+<summary><b>Previous releases (v6.0.0 – v6.1.1)</b></summary>
+
 ### What's New in v6.1.1
 
 - **Smoother Cutscenes & Gameplay:** Reduced mid-play/cutscene freezes and stutters.
 - **Better Texture Loading (4 GB & 6 GB):** Steadier texture cache and safer **4 GB** launcher preset.
 - **RT OFF / Legacy Updated:** Includes all `v6.1.0` & `v6.1.1` stability fixes. *(No shader recompile needed from `v6.1.0`.)*
-
-<details>
-<summary><b>Previous releases (v6.0.0 – v6.1.0)</b></summary>
 
 ### What's New in v6.1.0
 
@@ -180,14 +184,18 @@ Recommended on 12–16 GB RAM PCs before compiling shaders or playing to avoid o
 
 > **Catatan NVIDIA:** driver **616.92** dan **617.42** paling stabil sejauh ini (**621.x** masih sering kena crash DXGI dan masalah Frame Generation).
 
+### Yang Baru di v6.1.2
+
+- Peningkatan stabilitas, visual, dan kenyamanan bermain untuk semua kelas GPU (RT ON & RT OFF / Legacy). *(Tidak perlu recompile shader dari `v6.1.0` / `v6.1.1`.)*
+
+<details>
+<summary><b>Rilis sebelumnya (v6.0.0 – v6.1.1)</b></summary>
+
 ### Yang Baru di v6.1.1
 
 - **Cutscene & Gameplay Lebih Mulus:** Mengurangi freeze dan stutter saat bermain maupun cutscene.
 - **Load Tekstur Lebih Stabil (4 GB & 6 GB):** Cache tekstur lebih terjaga dan preset **4 GB** di launcher lebih aman.
 - **RT OFF / Legacy Ikut Terbaru:** Sudah mencakup semua perbaikan stabilitas `v6.1.0` & `v6.1.1`. *(Tidak perlu recompile shader dari `v6.1.0`.)*
-
-<details>
-<summary><b>Rilis sebelumnya (v6.0.0 – v6.1.0)</b></summary>
 
 ### Yang Baru di v6.1.0
 
