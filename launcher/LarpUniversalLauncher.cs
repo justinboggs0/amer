@@ -31,8 +31,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Moriz Brasco / AMER")]
 [assembly: AssemblyProduct("AMER")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Moriz Brasco — GNU GPL-3.0-or-later")]
-[assembly: AssemblyVersion("6.0.4.0")]
-[assembly: AssemblyFileVersion("6.0.4.0")]
+[assembly: AssemblyVersion("6.1.1.0")]
+[assembly: AssemblyFileVersion("6.1.1.0")]
 
 namespace AmerLauncher
 {
@@ -555,7 +555,7 @@ namespace AmerLauncher
 
         public bool SkipIntro = true;
         public bool RayTracing = true;
-        public const int CurrentPreset4GbVersion = 2;
+        public const int CurrentPreset4GbVersion = 3;
         public string VramMode = "Auto";
         public int Preset4GbVersion = 0;
         public bool Optimize6GbVram = false;
@@ -620,7 +620,7 @@ namespace AmerLauncher
             c.UpscalerScale = gpu.IsLowVram ? "0.50" : "0.667";
             c.RayTracing = !gpu.IsGtx16 && !gpu.IsLegacyNoMesh;
             c.VramMode = (gpu.IsLowVram || gpu.Is8GbVram) ? "Auto" : "Off";
-            c.Optimize6GbVram = gpu.IsLowVram;
+            c.Optimize6GbVram = gpu.IsLowVram && !gpu.Is4GbVram;
             c.DlssRr = false;
             c.DlssRrPreset = "F";
             return c;
@@ -1833,7 +1833,7 @@ namespace AmerLauncher
     // ========================================================================
     class LauncherForm : Form
     {
-        private const string AppVersion = "6.1.0";
+        private const string AppVersion = "6.1.1";
         private readonly string _larpRoot, _configPath;
         private readonly NativeApi.GpuInfo _gpu;
         private readonly Size _nativeRes;
@@ -1969,11 +1969,20 @@ namespace AmerLauncher
 
             bool isFirstRun = !File.Exists(_configPath);
             _cfg = LauncherConfig.Load(_configPath, _gpu, _nativeRes);
-            if ((isFirstRun || _cfg.Preset4GbVersion < LauncherConfig.CurrentPreset4GbVersion) && EffectiveVramMode() == "4 GB")
+            if (EffectiveVramMode() == "4 GB")
             {
-                Apply4GbGraphicsPresetToIni(true);
-                _cfg.Preset4GbVersion = LauncherConfig.CurrentPreset4GbVersion;
-                SaveConfigSilent();
+                if (isFirstRun || _cfg.Preset4GbVersion < 2)
+                {
+                    Apply4GbGraphicsPresetToIni(true);
+                    _cfg.Preset4GbVersion = LauncherConfig.CurrentPreset4GbVersion;
+                    SaveConfigSilent();
+                }
+                else if (_cfg.Preset4GbVersion < LauncherConfig.CurrentPreset4GbVersion)
+                {
+                    Migrate4GbPresetV2ToV3();
+                    _cfg.Preset4GbVersion = LauncherConfig.CurrentPreset4GbVersion;
+                    SaveConfigSilent();
+                }
             }
             else if (isFirstRun && EffectiveVramMode() == "6 GB")
             {
@@ -2587,7 +2596,7 @@ namespace AmerLauncher
             _qVramSeg = new SegmentedControl(new[] { "Off", "4GB", "6GB", "8GB" }, _dpi);
             _qVramSeg.Width = S(228);
             _qVramSeg.Height = S(28);
-            _toolTip.SetToolTip(_qVramSeg, "VRAM optimization tier: Off (no VRAM limiter), 4GB (2200 MiB tier + 50% pop), 6GB (Stream Auto + scale <=0.50), 8GB (Series S + Quality 0.667).");
+            _toolTip.SetToolTip(_qVramSeg, "VRAM optimization tier: Off (no VRAM limiter), 4GB (2880 MiB tier + 50% pop), 6GB (Stream Auto + scale <=0.50), 8GB (Series S + Quality 0.667).");
             _qVramSeg.SelectedChanged += (s, e) =>
             {
                 if (_loadingUi) return;
@@ -3072,6 +3081,12 @@ namespace AmerLauncher
             {
                 foreach (SettingDef d in SettingsCatalog.MainGraphicsDefs)
                     updates[d.Key] = "default";
+                updates["hair_gpu_memory_budget"] = "default";
+                updates["people_texture_limit"] = "default";
+                updates["people_props_texture_limit"] = "default";
+                updates["vehicle_texture_limit"] = "default";
+                updates["weapon_texture_limit"] = "default";
+                updates["vehicle_hd_count"] = "default";
                 GameSettingsIni.Save(GameSettingsIni.GetPath(_larpRoot), updates);
                 LoadIniRows();
                 RefreshPresetButtons();
@@ -3245,9 +3260,9 @@ namespace AmerLauncher
             AddRow(flp, "NVIDIA Reflex", _gpu.IsNvidia ? "Auto = ON with Frame Gen, OFF in Native (avoids frametime jitter)." : "NVIDIA only (auto-disabled on AMD/Intel GPUs).", _segReflex);
             AddRow(flp, "Sharpening", "Post-upscale sharpening strength.", _ddSharpening);
 
-            AddRow(flp, "4 GB VRAM Optimization", "ON: Series S + Stream Budget Auto (2200 MiB engine tier) + scale <=0.50 + texture 2 levels down + 50% crowd/traffic + half-res UI.", _tgOpt4Gb);
+            AddRow(flp, "4 GB VRAM Optimization", "ON: Series S + Stream Budget Auto (2880 MiB engine tier) + scale <=0.50 + texture 2 levels down + 50% crowd/traffic + half-res UI.", _tgOpt4Gb);
             AddRow(flp, "6 GB VRAM Optimization", "ON: Series S + Stream Budget Auto + scale <=0.50 + half-res UI + tuned lighting, volumetric & foliage boost (turns 4/8 GB OFF).", _tgOpt6Gb);
-            AddRow(flp, "8 GB VRAM Optimization", "ON: Zero 6 GB tuners (full 4K UI, 1200m BVH, Quality 0.667) + native 8 GB headroom & mip cache (turns 4/6 GB OFF).", _tgOpt8Gb);
+            AddRow(flp, "8 GB VRAM Optimization", "ON: Series S + Quality 0.667 + native 8 GB headroom & mip cache (zero 6 GB tuners; full UI & BVH; turns 4/6 GB OFF).", _tgOpt8Gb);
             AddRow(flp, "FPS Boost", "ON: Instant engine lighting, volumetric & foliage boost for all GPUs (already included in 4 GB & 6 GB modes) + adaptive crowd/LOD protection under heavy drops (default OFF).", _tgFpsBoost);
             AddRow(flp, "Console Profile", "Emulated console target (Series X default on >= 12 GB VRAM; Series S on 6-8 GB).", _segConsole);
             AddRow(flp, "Display Mode", "Borderless, fullscreen, or windowed.", _segDisplayMode);
@@ -5048,6 +5063,16 @@ namespace AmerLauncher
             ApplyVramModeChange(target);
         }
 
+        private void Migrate4GbPresetV2ToV3()
+        {
+            var updates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            updates["directional_shadow_quality"] = "medium";
+            updates["global_illumination_quality"] = "default";
+            updates["volumetrics_quality"] = "default";
+            updates["water_quality"] = "default";
+            GameSettingsIni.Save(GameSettingsIni.GetPath(_larpRoot), updates);
+        }
+
         private void Apply4GbGraphicsPresetToIni(bool enable)
         {
             var updates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -5057,10 +5082,10 @@ namespace AmerLauncher
             updates["directional_shadow_quality"] = enable ? "medium" : "default";
             updates["shadow_soft_shadows"] = enable ? "low" : "default";
             updates["local_shadow_quality"] = enable ? "low" : "default";
-            updates["global_illumination_quality"] = enable ? "low" : "default";
+            updates["global_illumination_quality"] = "default";
             updates["reflection_quality"] = enable ? "low" : "default";
-            updates["volumetrics_quality"] = enable ? "low" : "default";
-            updates["water_quality"] = enable ? "low" : "default";
+            updates["volumetrics_quality"] = "default";
+            updates["water_quality"] = "default";
             updates["particle_quality"] = enable ? "low" : "default";
             updates["grass_lod"] = enable ? "0.5" : "default";
             updates["object_detail_distance"] = enable ? "0.5" : "default";
@@ -7955,8 +7980,10 @@ namespace AmerLauncher
                 {
                     foreach (string blobDir in Directory.GetDirectories(parent, "blobs-windows-*"))
                     {
-                        string mf = Path.Combine(blobDir, "warm-manifest-v1.bin");
-                        if (File.Exists(mf)) { try { File.Delete(mf); } catch { } }
+                        foreach (string mf in Directory.GetFiles(blobDir, "warm-manifest-v1*.bin"))
+                        {
+                            try { File.Delete(mf); } catch { }
+                        }
                     }
                 }
                 catch { }

@@ -5,7 +5,7 @@
 # AMER
 
 Custom Windows compatibility layer and native launcher by Moriz Brasco.<br/>
-Latest release: [**AMER v6.1.0**](https://github.com/MorizBrasco/amer/releases/tag/v6.1.0) — **Ray Tracing ON** performance update, updated **4 GB / 6 GB** & **`FPS Boost`** modes, and **`PLAY + MODS`** with 1-click **Kerosene** install.<br/>
+Latest release: [**AMER v6.1.1**](https://github.com/MorizBrasco/amer/releases/tag/v6.1.1) — Stability hotfix for **4 GB / 6 GB / 8 GB+** (RT ON & RT OFF / Legacy). **No shader recompile needed from v6.1.0.**<br/>
 Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 
 [English](#english) | [Bahasa Indonesia](#bahasa-indonesia) | [Performance](#performance) | [Build](#building-from-source) | [Fluxer](https://fluxer.gg/NloyFNpm) | [Credits](CREDITS.md) | [GPL-3.0](LICENSE)
@@ -39,6 +39,15 @@ Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 | **Disk** | SSD (~20 GB free for shader cache) | NVMe SSD |
 
 > **NVIDIA note:** drivers **616.92** and **617.42** are the most stable versions tested so far (**621.x** currently has known DXGI crash and Frame Generation issues).
+
+### What's New in v6.1.1
+
+- **Smoother Cutscenes & Gameplay:** Reduced mid-play/cutscene freezes and stutters.
+- **Better Texture Loading (4 GB & 6 GB):** Steadier texture cache and safer **4 GB** launcher preset.
+- **RT OFF / Legacy Updated:** Includes all `v6.1.0` & `v6.1.1` stability fixes. *(No shader recompile needed from `v6.1.0`.)*
+
+<details>
+<summary><b>Previous releases (v6.0.0 – v6.1.0)</b></summary>
 
 ### What's New in v6.1.0
 
@@ -77,6 +86,8 @@ Community & Support: [**Join AMER Fluxer Server**](https://fluxer.gg/NloyFNpm)
 - **Frame Generation & Upscaling:** Fixed **XeSS `2x`** flicker/crashes, reduced car ghosting on **FSR / Frame Gen**, fixed **`3x–6x` Frame Gen**, and added optional **DLSS Ray Reconstruction**.
 - **New In-Game Features (`F9` / `F10`):** Built-in **Game Filter** (`Off`–`Gold`), **Crowd & Traffic (`0%–150%`)**, individual **Visual Effect** toggles, cleaner **`F9`** overlay with specs & active Frame Gen, single map cursor, and auto-hiding cursor on Map/F10 close or controller use.
 - **AMD Fixes & Launcher `v6.0.0`:** Better AMD stability (including fixed black phone photos), cleaner **Play** layout synced with **F10**, new **Settings -> Mods** tab, and safer auto-updates from v5.2.8.1.
+
+</details>
 
 ### GPU Modes & Ray Tracing Toggle (updated in v6.0.0)
 
@@ -169,6 +180,15 @@ Recommended on 12–16 GB RAM PCs before compiling shaders or playing to avoid o
 
 > **Catatan NVIDIA:** driver **616.92** dan **617.42** paling stabil sejauh ini (**621.x** masih sering kena crash DXGI dan masalah Frame Generation).
 
+### Yang Baru di v6.1.1
+
+- **Cutscene & Gameplay Lebih Mulus:** Mengurangi freeze dan stutter saat bermain maupun cutscene.
+- **Load Tekstur Lebih Stabil (4 GB & 6 GB):** Cache tekstur lebih terjaga dan preset **4 GB** di launcher lebih aman.
+- **RT OFF / Legacy Ikut Terbaru:** Sudah mencakup semua perbaikan stabilitas `v6.1.0` & `v6.1.1`. *(Tidak perlu recompile shader dari `v6.1.0`.)*
+
+<details>
+<summary><b>Rilis sebelumnya (v6.0.0 – v6.1.0)</b></summary>
+
 ### Yang Baru di v6.1.0
 
 - **FPS Lebih Tinggi & Lebih Mulus (Semua GPU, RT ON):** Performa lebih kencang dan lebih minim stutter di area padat.
@@ -206,6 +226,8 @@ Recommended on 12–16 GB RAM PCs before compiling shaders or playing to avoid o
 - **Frame Generation & Upscaling:** Perbaikan flicker/crash **XeSS `2x`**, pengurangan ghosting mobil di **FSR / Frame Gen**, perbaikan mode **`3x–6x` Frame Gen**, serta opsi **DLSS Ray Reconstruction**.
 - **Fitur Baru di Game (`F9` / `F10`):** **Game Filter** bawaan (`Off`–`Gold`), **Crowd & Traffic (`0%–150%`)**, saklar **Efek Visual** satuan, overlay **`F9`** lebih rapi (spek + status Frame Gen aktif), 1 kursor peta, dan kursor otomatis sembunyi saat tutup Map/F10 atau pakai stik.
 - **Perbaikan AMD & Launcher `v6.0.0`:** Stabilitas AMD meningkat (termasuk perbaikan foto HP hitam), layout **Play** lebih rapi & sinkron **F10**, tab **Settings -> Mods**, serta auto-update v5.2.8.1 lebih aman.
+
+</details>
 
 ### Mode GPU & Toggle Ray Tracing (diperbarui di v6.0.0)
 

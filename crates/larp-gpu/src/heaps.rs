@@ -113,7 +113,7 @@ fn piece_len_for(kind: Kind, size: u64) -> Option<u64> {
 
 #[cfg(test)]
 fn piece_len(size: u64) -> Option<u64> {
-    piece_len_for(Kind::Card, size)
+    piece_len_for_dedicated(Kind::Card, size, 0)
 }
 
 /// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A

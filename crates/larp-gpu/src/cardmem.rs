@@ -325,6 +325,10 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 /// bands thinned, the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
+/// Sustained refusal frames required before escalating past `CARD_OVER_MOST`
+/// (2 -> 3 -> 4, which blurs near textures), filtering brief load/cutscene
+/// refusal bursts (~0.8 s at 30 FPS) without delaying real starvation response.
+const RAISE_EMERGENCY_FRAMES: u32 = 24;
 const LOWER_FRAMES: u32 = 450;
 /// Fast recovery from emergency levels (`> CARD_OVER_MOST`) once refusals
 /// stop, so temporary load-screen refusals never leave near textures down.
@@ -381,7 +385,8 @@ impl Pressure {
         if pressed {
             self.calm = 0;
             self.hot += 1;
-            if self.hot >= RAISE_FRAMES && self.level < MOST_PRESSURE {
+            let needed = if self.level >= CARD_OVER_MOST { RAISE_EMERGENCY_FRAMES } else { RAISE_FRAMES };
+            if self.hot >= needed && self.level < MOST_PRESSURE {
                 self.hot = 0;
                 if self.since_lower <= BOUNCE_FRAMES {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
@@ -484,19 +489,38 @@ pub(crate) fn pressure_tick(frame: u64) {
                     false
                 }
             });
-            if should_run && let Some(host) = crate::host::host_if_initialized() {
-                crate::heaps::repromote_card_heaps(&host.device);
-                tracing::info!(
-                    card_mb = f.used >> 20,
-                    budget_mb = f.budget >> 20,
-                    "card memory: VRAM pressure subsided; repromoted card heaps to Critical residency"
-                );
+            if should_run {
+                schedule_repromote(f.used >> 20, f.budget >> 20);
             }
         }
         let elastic_cap = elastic_cap_for(f, ASKED.load(Relaxed));
         let raw_cap = f.budget.saturating_sub(HARD_GUARD).max(elastic_cap);
         crate::pager::elastic_tick(effective_used(f), elastic_cap, f.used, raw_cap);
     }
+}
+
+/// Offloads 100+ heap `SetResidencyPriority` promotion off the frame-origin
+/// thread onto a single lazy background worker (`sync_channel(1)` coalescing).
+fn schedule_repromote(card_mb: u64, budget_mb: u64) {
+    static TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<(u64, u64)>> = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, u64)>(1);
+        let _ = std::thread::Builder::new().name("larp-repromote".into()).spawn(move || {
+            crate::host::background_thread();
+            while let Ok((card_mb, budget_mb)) = rx.recv() {
+                if let Some(host) = crate::host::host_if_initialized() {
+                    crate::heaps::repromote_card_heaps(&host.device);
+                    tracing::info!(
+                        card_mb,
+                        budget_mb,
+                        "card memory: VRAM pressure subsided; repromoted card heaps to Critical residency"
+                    );
+                }
+            }
+        });
+        tx
+    });
+    let _ = tx.try_send((card_mb, budget_mb));
 }
 
 /// Elastic streaming ceiling by VRAM tier:
@@ -795,9 +819,18 @@ fn vram_reserve_enabled(mode: VramReserveMode, dedicated: u64, asked: u64) -> bo
     }
 }
 
+/// Small safety margin below WDDM `AvailableForReservation` so transient DWM
+/// rounding does not cause `SetVideoMemoryReservation` refusals at the ceiling.
+const VRAM_RESERVE_SAFETY_MARGIN: u64 = 16 << 20;
+
 fn vram_reserve_target(system_budget: u64, asked: u64, available_for_reservation: u64) -> u64 {
     let effective = if asked == 0 { system_budget } else { system_budget.min(asked) };
-    effective.min(available_for_reservation)
+    let safe_available = if available_for_reservation > VRAM_RESERVE_SAFETY_MARGIN {
+        available_for_reservation - VRAM_RESERVE_SAFETY_MARGIN
+    } else {
+        available_for_reservation
+    };
+    effective.min(safe_available)
 }
 
 fn vram_reserve_should_update(
@@ -1059,7 +1092,8 @@ mod tests {
     #[test]
     fn refusals_raise_fast_and_calm_lowers_slowly() {
         let mut p = Pressure::default();
-        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+        let to_top = RAISE_FRAMES * CARD_OVER_MOST + RAISE_EMERGENCY_FRAMES * (MOST_PRESSURE - CARD_OVER_MOST);
+        assert_eq!(run(&mut p, PRESSED, to_top), [1, 2, 3, 4]);
         // Held at the most.
         assert!(run(&mut p, PRESSED, 1000).is_empty());
         // Above CARD_OVER_MOST, recovers quickly back to CARD_OVER_MOST once refusals stop.
@@ -1077,6 +1111,21 @@ mod tests {
     }
 
     #[test]
+    fn short_refusal_burst_does_not_escalate_past_card_over_most() {
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * CARD_OVER_MOST), [1, 2]);
+        // A brief refusal burst shorter than RAISE_EMERGENCY_FRAMES holds level 2.
+        assert!(run(&mut p, PRESSED, RAISE_EMERGENCY_FRAMES - 1).is_empty());
+        assert_eq!(p.level, CARD_OVER_MOST);
+        // A calm frame resets the burst counter cleanly.
+        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_over: true }, 1).is_empty());
+        assert!(run(&mut p, PRESSED, RAISE_EMERGENCY_FRAMES - 1).is_empty());
+        assert_eq!(p.level, CARD_OVER_MOST);
+        // One more sustained frame crosses RAISE_EMERGENCY_FRAMES into level 3.
+        assert_eq!(run(&mut p, PRESSED, 1), [3]);
+    }
+
+    #[test]
     fn the_card_past_its_target_thins_far_bands_only_and_holds() {
         const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true };
         let mut p = Pressure::default();
@@ -1085,7 +1134,7 @@ mod tests {
         // Refusals raise past it; the card past its target alone then
         // lowers back to its most, not below.
         let hot = Sample { refused: 5, pool_milli: 1000, card_over: true };
-        assert_eq!(run(&mut p, hot, RAISE_FRAMES * 2), [3, 4]);
+        assert_eq!(run(&mut p, hot, RAISE_EMERGENCY_FRAMES * 2), [3, 4]);
         let levels = run(&mut p, OVER, 1_000_000);
         assert_eq!(levels.last(), Some(&CARD_OVER_MOST));
         assert!(levels.iter().all(|&l| l >= CARD_OVER_MOST));
@@ -1174,10 +1223,11 @@ mod tests {
     #[test]
     fn vram_reserve_target_and_hysteresis() {
         const MB: u64 = 1 << 20;
-        // Clamps to min(effective_budget, available_for_reservation).
+        // Clamps to min(effective_budget, available_for_reservation - safety_margin).
         assert_eq!(vram_reserve_target(5152 * MB, 0, 5300 * MB), 5152 * MB);
-        assert_eq!(vram_reserve_target(5152 * MB, 0, 4800 * MB), 4800 * MB);
+        assert_eq!(vram_reserve_target(5152 * MB, 0, 4800 * MB), 4800 * MB - VRAM_RESERVE_SAFETY_MARGIN);
         assert_eq!(vram_reserve_target(5152 * MB, 4096 * MB, 5300 * MB), 4096 * MB);
+        assert_eq!(vram_reserve_target(5152 * MB, 0, 12 * MB), 12 * MB);
 
         // Zero target never triggers an update.
         assert!(!vram_reserve_should_update(None, 0, 0, 0));

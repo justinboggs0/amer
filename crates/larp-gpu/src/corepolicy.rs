@@ -12,10 +12,10 @@
 //!    AMER's frame/pacer threads (`hint_frame_thread`) without overriding
 //!    `larp-hle`'s existing affinity placement.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Once, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::SystemInformation::{
@@ -34,6 +34,7 @@ const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
 const MAX_BACKOFF_SECS: u64 = 30;
 const INITIAL_BACKOFF_SECS: u64 = 1;
 const REDISCOVERY_BACKOFF_SECS: u64 = 2;
+const WORKER_POLL_SECS: u64 = 2;
 
 #[repr(C)]
 #[allow(non_snake_case)]
@@ -86,19 +87,23 @@ struct Topology {
     is_hybrid: bool,
     p_mask: usize,
     e_mask: usize,
+    all_mask: usize,
 }
 
-/// Classifies `(efficiency_class, logical_mask)` pairs into P-core and E-core
-/// masks. Homogeneous CPUs (single efficiency class) yield `is_hybrid = false`
-/// and zero masks so affinity is never restricted on uniform architectures.
+/// Classifies `(efficiency_class, logical_mask)` pairs into P-core, E-core,
+/// and full group-0 masks. Homogeneous CPUs (single efficiency class) yield
+/// `is_hybrid = false` with `all_mask` populated so gameplay-only background
+/// isolation can still cap `"D3D Background Thread*"` on `>= 6`-thread CPUs.
 fn classify_cores(cores: &[(u8, usize)]) -> Topology {
     if cores.is_empty() {
         return Topology {
             is_hybrid: false,
             p_mask: 0,
             e_mask: 0,
+            all_mask: 0,
         };
     }
+    let all_mask = cores.iter().fold(0usize, |acc, &(_, mask)| acc | mask);
     let min_class = cores.iter().map(|&(c, _)| c).min().unwrap_or(0);
     let max_class = cores.iter().map(|&(c, _)| c).max().unwrap_or(0);
     if min_class == max_class {
@@ -106,6 +111,7 @@ fn classify_cores(cores: &[(u8, usize)]) -> Topology {
             is_hybrid: false,
             p_mask: 0,
             e_mask: 0,
+            all_mask,
         };
     }
     let mut p_mask = 0usize;
@@ -121,7 +127,40 @@ fn classify_cores(cores: &[(u8, usize)]) -> Topology {
         is_hybrid: p_mask != 0 && e_mask != 0,
         p_mask,
         e_mask,
+        all_mask,
     }
+}
+
+/// On homogeneous (non-hybrid) CPUs with `>= 6` logical processors in group 0,
+/// picks the highest `max(2, total / 6)` logical processors for isolating
+/// `"D3D Background Thread*"` during active gameplay. Returns `0` on `< 6`
+/// logical processors so quad-thread CPUs stay unrestricted.
+fn non_hybrid_background_mask(all_mask: usize) -> usize {
+    let total = all_mask.count_ones() as usize;
+    if total < 6 {
+        return 0;
+    }
+    let want = (total / 6).max(2);
+    let mut mask = 0usize;
+    let mut picked = 0usize;
+    for bit in (0..usize::BITS as usize).rev() {
+        let b = 1usize << bit;
+        if (all_mask & b) != 0 {
+            mask |= b;
+            picked += 1;
+            if picked >= want {
+                break;
+            }
+        }
+    }
+    mask
+}
+
+/// Non-hybrid background affinity isolation engages only during active gameplay
+/// (past menu hold and idle pipeline workers), restoring full CPU affinity
+/// during loading screens and shader compilation bursts.
+fn should_limit_non_hybrid(world_seen: bool, holding_input: bool, making: u64) -> bool {
+    world_seen && !holding_input && making == 0
 }
 
 /// Parses variable-length `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` records
@@ -173,6 +212,7 @@ fn query_topology() -> Topology {
             is_hybrid: false,
             p_mask: 0,
             e_mask: 0,
+            all_mask: 0,
         };
     }
     let mut buf = vec![0u8; len as usize];
@@ -189,6 +229,7 @@ fn query_topology() -> Topology {
             is_hybrid: false,
             p_mask: 0,
             e_mask: 0,
+            all_mask: 0,
         };
     }
     let total = (len as usize).min(buf.len());
@@ -238,14 +279,13 @@ fn next_backoff_secs(current: u64, found_new: bool) -> u64 {
 }
 
 /// Applies Win11 EcoQoS (when supported), below-normal priority, and optional
-/// E-core affinity pinning to a single background driver thread.
-fn demote_background_thread(tid: u32, e_mask: usize) -> bool {
+/// affinity pinning to a single background driver thread, returning its owned
+/// handle for future affinity updates.
+fn demote_background_thread(tid: u32, affinity_mask: usize) -> Option<OwnedHandle> {
     // SAFETY: opens target thread with minimal set-information rights; RAII closes it.
-    let Some(handle) = OwnedHandle::new(unsafe {
+    let handle = OwnedHandle::new(unsafe {
         OpenThread(THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION, 0, tid)
-    }) else {
-        return false;
-    };
+    })?;
     let state = THREAD_POWER_THROTTLING_STATE {
         Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
         ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
@@ -261,11 +301,11 @@ fn demote_background_thread(tid: u32, e_mask: usize) -> bool {
             std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
         );
         let _ = SetThreadPriority(handle.raw(), THREAD_PRIORITY_BELOW_NORMAL);
-        if e_mask != 0 {
-            let _ = SetThreadAffinityMask(handle.raw(), e_mask);
+        if affinity_mask != 0 {
+            let _ = SetThreadAffinityMask(handle.raw(), affinity_mask);
         }
     }
-    true
+    Some(handle)
 }
 
 /// Disables EcoQoS throttling on the current hot frame/pacer thread so Windows 11
@@ -290,34 +330,9 @@ pub(crate) fn hint_frame_thread() {
     }
 }
 
-struct SweepState {
-    configured: HashSet<u32>,
-    backoff_secs: u64,
-}
-
-static SWEEP: OnceLock<Mutex<SweepState>> = OnceLock::new();
-static NEXT_SWEEP_TICK: AtomicU64 = AtomicU64::new(0);
-static TICK_COUNT: AtomicU64 = AtomicU64::new(0);
-
-/// Called once per second from the host's 1-second housekeeping tick.
-/// Uses exponential backoff so steady-state gameplay incurs zero snapshot syscalls.
-pub(crate) fn sweep_second() {
-    if !enabled() {
-        return;
-    }
-    let tick = TICK_COUNT.fetch_add(1, Ordering::Relaxed);
-    let next = NEXT_SWEEP_TICK.load(Ordering::Relaxed);
-    if tick < next {
-        return;
-    }
-    let topo = topology();
-    let e_mask = if topo.is_hybrid { topo.e_mask } else { 0 };
-    // SAFETY: process ID query + toolhelp snapshot guarded by RAII `OwnedHandle`.
-    let pid = unsafe { GetCurrentProcessId() };
-    let Some(snap) = OwnedHandle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }) else {
-        NEXT_SWEEP_TICK.store(tick + MAX_BACKOFF_SECS, Ordering::Relaxed);
-        return;
-    };
+fn snapshot_process_threads(pid: u32) -> Option<Vec<u32>> {
+    // SAFETY: toolhelp snapshot guarded by RAII `OwnedHandle`.
+    let snap = OwnedHandle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) })?;
     let mut live = Vec::new();
     let mut entry = THREADENTRY32 {
         dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
@@ -340,39 +355,123 @@ pub(crate) fn sweep_second() {
             }
         }
     }
-    drop(snap);
+    Some(live)
+}
 
-    let mutex = SWEEP.get_or_init(|| {
-        Mutex::new(SweepState {
-            configured: HashSet::new(),
-            backoff_secs: INITIAL_BACKOFF_SECS,
-        })
+fn worker_loop() {
+    // SAFETY: pseudo-handle for this background worker thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    let topo = topology();
+    let non_hybrid_bg = if topo.is_hybrid { 0 } else { non_hybrid_background_mask(topo.all_mask) };
+    let pid = unsafe { GetCurrentProcessId() };
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut unnamed_once: HashSet<u32> = HashSet::new();
+    let mut tracked: HashMap<u32, (OwnedHandle, usize)> = HashMap::new();
+    let mut backoff_secs = INITIAL_BACKOFF_SECS;
+    let mut next_snapshot = Instant::now();
+    let mut world_seen = false;
+
+    loop {
+        let holding = crate::pipeline::holding_input();
+        if !world_seen && !holding && crate::frame::current() >= 60 {
+            world_seen = true;
+        }
+        let target_mask = if topo.is_hybrid {
+            topo.e_mask
+        } else if non_hybrid_bg != 0 {
+            if should_limit_non_hybrid(world_seen, holding, crate::pipeline::making()) {
+                non_hybrid_bg
+            } else {
+                topo.all_mask
+            }
+        } else {
+            0
+        };
+
+        // Update affinity of already-tracked D3D background threads whenever the
+        // phase changes (loading/compile <-> gameplay on non-hybrid CPUs).
+        if target_mask != 0 {
+            for (handle, cur_mask) in tracked.values_mut() {
+                if *cur_mask != target_mask {
+                    // SAFETY: valid owned thread handle with THREAD_SET_INFORMATION.
+                    let prev = unsafe { SetThreadAffinityMask(handle.raw(), target_mask) };
+                    if prev != 0 {
+                        *cur_mask = target_mask;
+                    }
+                }
+            }
+        }
+
+        let now = Instant::now();
+        if now >= next_snapshot {
+            if let Some(live) = snapshot_process_threads(pid) {
+                let live_set: HashSet<u32> = live.iter().copied().collect();
+                seen.retain(|tid| live_set.contains(tid));
+                unnamed_once.retain(|tid| live_set.contains(tid));
+                tracked.retain(|tid, _| live_set.contains(tid));
+
+                let mut newly_isolated = 0u32;
+                for tid in live {
+                    if seen.contains(&tid) || tracked.contains_key(&tid) {
+                        continue;
+                    }
+                    let name = crate::stall::name_of(tid);
+                    if is_d3d_background_thread(&name) {
+                        if let Some(handle) = demote_background_thread(tid, target_mask) {
+                            tracked.insert(tid, (handle, target_mask));
+                            seen.insert(tid);
+                            unnamed_once.remove(&tid);
+                            newly_isolated += 1;
+                        }
+                    } else if !name.is_empty() {
+                        seen.insert(tid);
+                        unnamed_once.remove(&tid);
+                    } else if !unnamed_once.insert(tid) {
+                        // Still unnamed on second snapshot: cache to skip future OpenThread calls.
+                        seen.insert(tid);
+                        unnamed_once.remove(&tid);
+                    }
+                }
+                if newly_isolated > 0 {
+                    tracing::info!(
+                        newly_isolated,
+                        total = tracked.len(),
+                        e_core_pin = topo.is_hybrid && topo.e_mask != 0,
+                        non_hybrid_pin = !topo.is_hybrid && non_hybrid_bg != 0,
+                        "corepolicy: isolated D3D background driver threads"
+                    );
+                }
+                backoff_secs = next_backoff_secs(backoff_secs, newly_isolated > 0);
+            } else {
+                backoff_secs = MAX_BACKOFF_SECS;
+            }
+            next_snapshot = Instant::now() + Duration::from_secs(backoff_secs);
+        }
+
+        let sleep_for = if !topo.is_hybrid && non_hybrid_bg != 0 {
+            Duration::from_secs(WORKER_POLL_SECS).min(next_snapshot.saturating_duration_since(Instant::now()))
+        } else {
+            next_snapshot.saturating_duration_since(Instant::now())
+        };
+        std::thread::sleep(sleep_for.max(Duration::from_millis(250)));
+    }
+}
+
+/// Called once per second from the host's 1-second housekeeping tick.
+/// Spawns a single low-priority background thread (`larp-corepolicy`) once so
+/// `CreateToolhelp32Snapshot` / `OpenThread` never execute on the Present thread.
+pub(crate) fn sweep_second() {
+    if !enabled() || crate::host::on_wine() {
+        return;
+    }
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        if let Err(err) = std::thread::Builder::new().name("larp-corepolicy".into()).spawn(worker_loop) {
+            tracing::warn!(error = %err, "corepolicy: failed to start background thread");
+        }
     });
-    let mut state = mutex.lock().unwrap_or_else(|e| e.into_inner());
-    let live_set: HashSet<u32> = live.iter().copied().collect();
-    state.configured.retain(|tid| live_set.contains(tid));
-
-    let mut newly_isolated = 0u32;
-    for tid in live {
-        if state.configured.contains(&tid) {
-            continue;
-        }
-        let name = crate::stall::name_of(tid);
-        if is_d3d_background_thread(&name) && demote_background_thread(tid, e_mask) {
-            state.configured.insert(tid);
-            newly_isolated += 1;
-        }
-    }
-    if newly_isolated > 0 {
-        tracing::info!(
-            newly_isolated,
-            total = state.configured.len(),
-            e_core_pin = e_mask != 0,
-            "corepolicy: isolated D3D background driver threads"
-        );
-    }
-    state.backoff_secs = next_backoff_secs(state.backoff_secs, newly_isolated > 0);
-    NEXT_SWEEP_TICK.store(tick + state.backoff_secs, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -399,6 +498,27 @@ mod tests {
         assert!(!u.is_hybrid);
         assert_eq!(u.p_mask, 0);
         assert_eq!(u.e_mask, 0);
+        assert_eq!(u.all_mask, 0b1111);
+    }
+
+    #[test]
+    fn non_hybrid_background_mask_and_phase_gating() {
+        // 4 logical CPUs stay unrestricted.
+        assert_eq!(non_hybrid_background_mask(0b1111), 0);
+        // 6 logical CPUs pick top 2.
+        assert_eq!(non_hybrid_background_mask(0b0011_1111), 0b0011_0000);
+        // 8 logical CPUs pick top 2.
+        assert_eq!(non_hybrid_background_mask(0x00ff), 0x00c0);
+        // 12 logical CPUs pick top 2.
+        assert_eq!(non_hybrid_background_mask(0x0fff), 0x0c00);
+        // 24 logical CPUs pick top 4.
+        assert_eq!(non_hybrid_background_mask(0x00ff_ffff), 0x00f0_0000);
+
+        // Non-hybrid affinity cap only applies in active play with idle workers.
+        assert!(!should_limit_non_hybrid(false, false, 0));
+        assert!(!should_limit_non_hybrid(true, true, 0));
+        assert!(!should_limit_non_hybrid(true, false, 1));
+        assert!(should_limit_non_hybrid(true, false, 0));
     }
 
     #[test]
