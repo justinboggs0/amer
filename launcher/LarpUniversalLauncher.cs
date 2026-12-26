@@ -31,8 +31,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("Moriz Brasco / AMER")]
 [assembly: AssemblyProduct("AMER")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 Moriz Brasco — GNU GPL-3.0-or-later")]
-[assembly: AssemblyVersion("6.1.2.0")]
-[assembly: AssemblyFileVersion("6.1.2.0")]
+[assembly: AssemblyVersion("6.1.3.0")]
+[assembly: AssemblyFileVersion("6.1.3.0")]
 
 namespace AmerLauncher
 {
@@ -1833,7 +1833,7 @@ namespace AmerLauncher
     // ========================================================================
     class LauncherForm : Form
     {
-        private const string AppVersion = "6.1.2";
+        private const string AppVersion = "6.1.3";
         private readonly string _larpRoot, _configPath;
         private readonly NativeApi.GpuInfo _gpu;
         private readonly Size _nativeRes;
@@ -5084,6 +5084,8 @@ namespace AmerLauncher
             updates["local_shadow_quality"] = enable ? "low" : "default";
             updates["global_illumination_quality"] = "default";
             updates["reflection_quality"] = enable ? "low" : "default";
+            updates["bvh_quality"] = enable ? "low" : "default";
+            updates["rt_lod_light_shadows"] = enable ? "off" : "default";
             updates["volumetrics_quality"] = "default";
             updates["water_quality"] = "default";
             updates["particle_quality"] = enable ? "low" : "default";
@@ -5380,7 +5382,7 @@ namespace AmerLauncher
             int dstorageCap = ComputeDstorageCapGb(freeGb);
             env["MIMALLOC_PURGE_DELAY"] = "10";
             env["LARP_DSTORAGE_CACHE_GB"] = dstorageCap.ToString(CultureInfo.InvariantCulture);
-            env["LARP_DSTORAGE_WORKERS"] = Math.Max(2, Math.Min(4, _logicalCores / 3)).ToString(CultureInfo.InvariantCulture);
+            env["LARP_DSTORAGE_WORKERS"] = ComputeDstorageWorkers(_logicalCores).ToString(CultureInfo.InvariantCulture);
             env["LARP_DSTORAGE_STAGING_MB"] = "32";
             env["LARP_KEEP_WORLD_LOAD"] = "1";
             env["LARP_XMA_PRIORITY"] = "1";
@@ -5680,7 +5682,7 @@ namespace AmerLauncher
             long freeGb = GetFreeDiskGb(_larpRoot);
             int dstorageCap = ComputeDstorageCapGb(freeGb);
             env["LARP_DSTORAGE_CACHE_GB"] = dstorageCap.ToString(CultureInfo.InvariantCulture);
-            env["LARP_DSTORAGE_WORKERS"] = Math.Max(2, Math.Min(4, _logicalCores / 3)).ToString(CultureInfo.InvariantCulture);
+            env["LARP_DSTORAGE_WORKERS"] = ComputeDstorageWorkers(_logicalCores).ToString(CultureInfo.InvariantCulture);
             env["LARP_DSTORAGE_STAGING_MB"] = "32";
             env["LARP_KEEP_WORLD_LOAD"] = "1";
             env["LARP_XMA_PRIORITY"] = "1";
@@ -6787,6 +6789,16 @@ namespace AmerLauncher
                 : totalRamGb > 10.0 ? 4
                 : 2;
             return Math.Min(diskCap, ramCap);
+        }
+
+        private static int ComputeDstorageWorkers(int logicalCores)
+        {
+            var ms = NativeApi.GetMemoryStatus();
+            double totalRamGb = ms.ullTotalPhys / (1024.0 * 1024.0 * 1024.0);
+            int ramCap = totalRamGb >= 28.0 ? 8
+                : totalRamGb >= 20.0 ? 6
+                : 4;
+            return Math.Max(2, Math.Min(ramCap, logicalCores / 2));
         }
 
         private static long GetFreeDiskGb(string path)

@@ -50,8 +50,8 @@ pub(crate) enum Priority {
     /// Render targets, depth-stencil buffers, frame-gen/sharpening surfaces,
     /// and card-local buffer heaps (`D3D12_RESIDENCY_PRIORITY_HIGH`).
     Critical,
-    /// Reserved intermediate tier strictly above WDDM `NORMAL` and below `Critical`.
-    #[allow(dead_code)]
+    /// Shader-writable UAV textures and buffers on `<= 4 GiB` cards (strictly
+    /// above WDDM `NORMAL` streamed textures, below `Critical` RT/DS/RTAS).
     Elevated,
     /// System-memory upload, read-back, and shared staging allocations
     /// (`D3D12_RESIDENCY_PRIORITY_LOW`).
@@ -107,23 +107,52 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
+/// Residency priority for shader-writable UAV surfaces and buffers:
+/// `Priority::Elevated` on `<= 4 GiB` cards (`0 < dedicated < CARD_4GB_UNDER`)
+/// so WDDM does not pin excessive UAVs at `Critical` ahead of streamed textures,
+/// and `Priority::Critical` on `>= 6 GiB` (or unknown `0`) cards.
+#[inline]
+pub(crate) const fn uav_priority_for(dedicated: u64) -> Priority {
+    if dedicated > 0 && dedicated < crate::cardmem::CARD_4GB_UNDER {
+        Priority::Elevated
+    } else {
+        Priority::Critical
+    }
+}
+
+/// Runtime wrapper around [`uav_priority_for`] using the active adapter's
+/// dedicated VRAM size.
+#[inline]
+pub(crate) fn uav_priority() -> Priority {
+    uav_priority_for(crate::cardmem::dedicated_memory_bytes())
+}
+
 /// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
-/// residency tier, or `None` to leave read-only/streamed textures at WDDM's
-/// default `NORMAL` priority.
+/// residency tier for an adapter with `dedicated` bytes of local VRAM, or
+/// `None` to leave read-only/streamed textures at WDDM's default `NORMAL`.
 ///
 /// Bit definitions match `D3D12_RESOURCE_FLAGS`:
 /// `0x1` = `ALLOW_RENDER_TARGET`, `0x2` = `ALLOW_DEPTH_STENCIL`,
 /// `0x4` = `ALLOW_UNORDERED_ACCESS`.
 #[inline]
-pub(crate) const fn for_texture_flags(flags: u32) -> Option<Priority> {
+pub(crate) const fn for_texture_flags_for(flags: u32, dedicated: u64) -> Option<Priority> {
     const ALLOW_RENDER_TARGET: u32 = 1;
     const ALLOW_DEPTH_STENCIL: u32 = 2;
     const ALLOW_UNORDERED_ACCESS: u32 = 4;
-    if flags & (ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS) != 0 {
+    if flags & (ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL) != 0 {
         Some(Priority::Critical)
+    } else if flags & ALLOW_UNORDERED_ACCESS != 0 {
+        Some(uav_priority_for(dedicated))
     } else {
         None
     }
+}
+
+/// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask for the
+/// active adapter.
+#[inline]
+pub(crate) fn for_texture_flags(flags: u32) -> Option<Priority> {
+    for_texture_flags_for(flags, crate::cardmem::dedicated_memory_bytes())
 }
 
 /// Whether idle depth/shadow colour twins (`resource::Twin`) should be demoted
@@ -188,6 +217,90 @@ pub(crate) fn should_demote_cold_twins() -> bool {
         crate::cardmem::dedicated_memory_bytes(),
         crate::cardmem::near_budget(),
     )
+}
+
+/// Whether cold idle depth-colour twins outside `LAYOUT_UNORDERED_ACCESS`
+/// (with zero in-flight GPU references) should be explicitly evicted via
+/// `ID3D12Device::Evict` to reclaim local VRAM until their next UAV barrier.
+///
+/// `LARP_TWIN_EVICT=0|off` disables; `1|on|force` enables on every card;
+/// unset (default) enables automatically on `< 7 GiB` cards (4–6 GB VRAM) and
+/// on larger cards whenever `cardmem::near_budget()` is active.
+pub(crate) fn should_evict_cold_twins_for(policy: TwinDemotePolicy, dedicated: u64, near_budget: bool) -> bool {
+    match policy {
+        TwinDemotePolicy::Off => false,
+        TwinDemotePolicy::Force => true,
+        TwinDemotePolicy::Auto => {
+            (dedicated > 0 && dedicated < crate::cardmem::TINY_CARD_UNDER) || near_budget
+        }
+    }
+}
+
+pub(crate) fn should_evict_cold_twins() -> bool {
+    static POLICY: OnceLock<TwinDemotePolicy> = OnceLock::new();
+    let policy = *POLICY.get_or_init(|| {
+        let p = twin_demote_policy_from(std::env::var("LARP_TWIN_EVICT").ok().as_deref());
+        tracing::info!(policy = ?p, "residency: barrier-bracketed cold depth-twin eviction (LARP_TWIN_EVICT)");
+        p
+    });
+    should_evict_cold_twins_for(
+        policy,
+        crate::cardmem::dedicated_memory_bytes(),
+        crate::cardmem::near_budget(),
+    )
+}
+
+/// Explicitly evicts committed `resources` from local VRAM (`ID3D12Device::Evict`).
+///
+/// # Safety contract
+/// Callers must guarantee every resource is a committed pageable with residency
+/// refcount 1, has zero in-flight GPU command list references, and is serialized
+/// against concurrent wake paths (e.g. via `Twin::wake_lock`).
+pub(crate) fn evict_resources(device: &ID3D12Device, resources: &[ID3D12Resource]) -> bool {
+    if resources.is_empty() || !enabled() {
+        return false;
+    }
+    let pageables: Vec<Option<ID3D12Pageable>> = resources.iter().map(|r| r.cast::<ID3D12Pageable>().ok()).collect();
+    if pageables.iter().any(Option::is_none) {
+        return false;
+    }
+    // SAFETY: live committed pageables guaranteed idle and serialized by caller.
+    match unsafe { device.Evict(&pageables) } {
+        Ok(()) => true,
+        Err(e) => {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::debug!(error = %e, count = pageables.len(), "residency: Evict failed (said once)");
+            }
+            false
+        }
+    }
+}
+
+/// Restores previously evicted committed `resources` back to `Priority::Critical`
+/// and makes them resident again. When `sync` is false, prefers asynchronous
+/// `EnqueueMakeResident` (`crate::async_residency::enqueue`, 0 ms CPU stall,
+/// GPU queue-gated before submission) and falls back to synchronous `MakeResident`.
+pub(crate) fn wake_evicted_resources(device: &ID3D12Device, resources: &[ID3D12Resource], sync: bool) {
+    if resources.is_empty() {
+        return;
+    }
+    set_resources_batch(device, resources, Priority::Critical);
+    let mut sync_fallback: Vec<Option<ID3D12Pageable>> = Vec::new();
+    for res in resources {
+        if !sync && crate::async_residency::enqueue(device, res) {
+            continue;
+        }
+        if let Ok(pageable) = res.cast::<ID3D12Pageable>() {
+            sync_fallback.push(Some(pageable));
+        }
+    }
+    if !sync_fallback.is_empty() {
+        // SAFETY: live committed pageables whose residency refcount was dropped by `evict_resources`.
+        if let Err(e) = unsafe { device.MakeResident(&sync_fallback) } {
+            tracing::warn!(error = %e, count = sync_fallback.len(), "residency: wake MakeResident failed");
+        }
+    }
 }
 
 /// Sets the WDDM residency priority of a **committed** `ID3D12Resource`.
@@ -327,7 +440,7 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
+    use super::{Priority, counts, flag_on, for_texture_flags_for, set_heap, set_resource, uav_priority_for};
 
     #[test]
     fn env_flag_defaults_on_and_respects_disable_values() {
@@ -361,16 +474,28 @@ mod tests {
 
     #[test]
     fn texture_flags_classify_targets_uavs_and_read_only_textures() {
-        // Plain read-only / streamed texture -> untouched WDDM NORMAL.
-        assert_eq!(for_texture_flags(0), None);
+        // Plain read-only / streamed texture -> untouched WDDM NORMAL on all tiers.
+        assert_eq!(for_texture_flags_for(0, 6 << 30), None);
+        assert_eq!(for_texture_flags_for(0, 4 << 30), None);
         // Deny-shader-resource (0x8) without RT/DS/UAV -> untouched NORMAL.
-        assert_eq!(for_texture_flags(0x8), None);
-        // Render target, depth-stencil, or compute UAV texture -> Critical.
-        assert_eq!(for_texture_flags(0x1), Some(Priority::Critical));
-        assert_eq!(for_texture_flags(0x2), Some(Priority::Critical));
-        assert_eq!(for_texture_flags(0x4), Some(Priority::Critical));
-        assert_eq!(for_texture_flags(0x1 | 0x4), Some(Priority::Critical));
-        assert_eq!(for_texture_flags(0x2 | 0x4), Some(Priority::Critical));
+        assert_eq!(for_texture_flags_for(0x8, 6 << 30), None);
+        assert_eq!(for_texture_flags_for(0x8, 4 << 30), None);
+        // On 6 GiB+ (and unknown 0): RT, DS, and compute UAV textures -> Critical.
+        for dedicated in [0u64, 6 << 30, 8 << 30] {
+            assert_eq!(uav_priority_for(dedicated), Priority::Critical);
+            assert_eq!(for_texture_flags_for(0x1, dedicated), Some(Priority::Critical));
+            assert_eq!(for_texture_flags_for(0x2, dedicated), Some(Priority::Critical));
+            assert_eq!(for_texture_flags_for(0x4, dedicated), Some(Priority::Critical));
+            assert_eq!(for_texture_flags_for(0x1 | 0x4, dedicated), Some(Priority::Critical));
+            assert_eq!(for_texture_flags_for(0x2 | 0x4, dedicated), Some(Priority::Critical));
+        }
+        // On 4 GiB (< 5 GiB): RT/DS stay Critical; pure UAV textures & buffers stay Elevated.
+        assert_eq!(uav_priority_for(4 << 30), Priority::Elevated);
+        assert_eq!(for_texture_flags_for(0x1, 4 << 30), Some(Priority::Critical));
+        assert_eq!(for_texture_flags_for(0x2, 4 << 30), Some(Priority::Critical));
+        assert_eq!(for_texture_flags_for(0x4, 4 << 30), Some(Priority::Elevated));
+        assert_eq!(for_texture_flags_for(0x1 | 0x4, 4 << 30), Some(Priority::Critical));
+        assert_eq!(for_texture_flags_for(0x2 | 0x4, 4 << 30), Some(Priority::Critical));
     }
 
     #[test]
@@ -466,5 +591,17 @@ mod tests {
         assert!(should_demote_cold_twins_for(TwinDemotePolicy::Auto, 8 << 30, true));
         assert!(!should_demote_cold_twins_for(TwinDemotePolicy::Off, 4 << 30, true));
         assert!(should_demote_cold_twins_for(TwinDemotePolicy::Force, 8 << 30, false));
+    }
+
+    #[test]
+    fn cold_twin_evict_policy_covers_4gb_6gb_and_near_budget_8gb() {
+        use super::{TwinDemotePolicy, should_evict_cold_twins_for};
+        // Auto: active on 4 GB and 6 GB (< 7 GiB); on 8+ GiB active only when near_budget.
+        assert!(should_evict_cold_twins_for(TwinDemotePolicy::Auto, 4 << 30, false));
+        assert!(should_evict_cold_twins_for(TwinDemotePolicy::Auto, 6 << 30, false));
+        assert!(!should_evict_cold_twins_for(TwinDemotePolicy::Auto, 8 << 30, false));
+        assert!(should_evict_cold_twins_for(TwinDemotePolicy::Auto, 8 << 30, true));
+        assert!(!should_evict_cold_twins_for(TwinDemotePolicy::Off, 6 << 30, true));
+        assert!(should_evict_cold_twins_for(TwinDemotePolicy::Force, 16 << 30, false));
     }
 }

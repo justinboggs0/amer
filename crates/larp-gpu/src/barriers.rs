@@ -180,6 +180,13 @@ const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
 const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
 const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
+
+/// Whether Enhanced Barrier `layout` is an unordered-access layout (common or
+/// direct-queue).
+#[inline]
+pub(crate) const fn is_uav_layout(layout: u32) -> bool {
+    matches!(layout, LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS)
+}
 const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
 const LAYOUT_DIRECT_COPY_SOURCE: u32 = 22;
 const LAYOUT_DIRECT_COPY_DEST: u32 = 23;
@@ -1284,39 +1291,55 @@ impl Read {
             }
         };
         let [from, to] = r.layout;
+        let from_uav = is_uav_layout(from);
+        let to_uav = is_uav_layout(to);
         // Lazily materialize a depth texture's UAV colour twin only when an
-        // enhanced barrier actually enters or leaves UNORDERED_ACCESS (#2420).
-        if depth_unordered && (from == LAYOUT_UNORDERED_ACCESS || to == LAYOUT_UNORDERED_ACCESS)
-            && let Some(twin) = twin.or_else(|| crate::resource::ensure_twin(resource))
-        {
-            let will_twin_in = to == LAYOUT_UNORDERED_ACCESS
-                && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
-                && r.flags & 1 == 0;
-            // Honour D3D12_TEXTURE_BARRIER_FLAG_DISCARD (bit 0) on twin_out too:
-            // copying or drawing a discarded depth texture back from its twin is dead work.
-            let will_twin_out = !will_twin_in
-                && from == LAYOUT_UNORDERED_ACCESS
-                && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
-                && r.flags & 1 == 0;
-            // The shaders' unordered access is the twin's, a texture the
-            // entry does not name: emit scoped Enhanced Texture barriers on
-            // the twin resource(s) directly whenever the twin was created with
-            // Enhanced Barriers (`twin.enhanced`), skipping planes that `twins_in` /
-            // `twins_out` already bracket with `around()` or that have no created UAV.
-            if twin.enhanced {
-                let can_copy = !(twin.through.is_some() && r.sub != WHOLE);
-                let need_colour = twin.has_colour_uav() && !(can_copy && (will_twin_in || will_twin_out));
-                let need_plane = twin.has_plane_uav() && !(can_copy && will_twin_out);
-                if need_colour || need_plane {
-                    self.take_twin_planes(&twin, r.sync, r.access, need_colour, need_plane);
+        // enhanced barrier actually enters UNORDERED_ACCESS (#2420 / V-Gold 1),
+        // or touch an already-materialized twin leaving UNORDERED_ACCESS.
+        if depth_unordered {
+            if from_uav || to_uav {
+                if let Some(twin) = if to_uav {
+                    twin.or_else(|| crate::resource::ensure_twin(resource))
+                } else {
+                    twin
+                } {
+                    twin.note_barrier_layout(to_uav, r.sub);
+                    let will_twin_in = to_uav
+                        && !from_uav
+                        && from != LAYOUT_UNDEFINED
+                        && r.flags & 1 == 0;
+                    // Honour D3D12_TEXTURE_BARRIER_FLAG_DISCARD (bit 0) on twin_out too:
+                    // copying or drawing a discarded depth texture back from its twin is dead work.
+                    let will_twin_out = !will_twin_in
+                        && from_uav
+                        && !to_uav
+                        && to != LAYOUT_UNDEFINED
+                        && r.flags & 1 == 0;
+                    // The shaders' unordered access is the twin's, a texture the
+                    // entry does not name: emit scoped Enhanced Texture barriers on
+                    // the twin resource(s) directly whenever the twin was created with
+                    // Enhanced Barriers (`twin.enhanced`), skipping planes that `twins_in` /
+                    // `twins_out` already bracket with `around()` or that have no created UAV.
+                    if twin.enhanced {
+                        let can_copy = !(twin.through.is_some() && r.sub != WHOLE);
+                        let need_colour = twin.has_colour_uav() && !(can_copy && (will_twin_in || will_twin_out));
+                        let need_plane = twin.has_plane_uav() && !(can_copy && will_twin_out);
+                        if need_colour || need_plane {
+                            self.take_twin_planes(&twin, r.sync, r.access, need_colour, need_plane);
+                        }
+                    } else {
+                        self.take(Global { sync: r.sync, access: r.access });
+                    }
+                    if will_twin_in {
+                        self.twins.push((true, at, twin, r.sub));
+                    } else if will_twin_out {
+                        self.twins.push((false, at, twin, r.sub));
+                    }
                 }
-            } else {
-                self.take(Global { sync: r.sync, access: r.access });
-            }
-            if will_twin_in {
-                self.twins.push((true, at, twin, r.sub));
-            } else if will_twin_out {
-                self.twins.push((false, at, twin, r.sub));
+            } else if let Some(twin) = twin.as_ref() {
+                // Any non-UAV barrier on an already-materialized depth twin clears
+                // its tracked UAV subresource mask (e.g. WHOLE DEPTH_WRITE/SRV reset).
+                twin.note_barrier_layout(false, r.sub);
             }
         }
         if self.direct && zeroes(r, &copy.texture) {
